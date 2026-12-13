@@ -16,7 +16,7 @@ if errorlevel 1 (
   exit /b 1
 )
 
-cmake -B build -G "Visual Studio 17 2022" -A x64 || exit /b 1
+cmake -B build -A x64 || exit /b 1
 cmake --build build --config Release --parallel || exit /b 1
 
 set "SRC=%CD%\build\SliceCrate_artefacts\Release\VST3\SliceCrate.vst3"
