@@ -1,0 +1,50 @@
+[
+  {
+    "file": "record_01.ogg",
+    "title": "Velvet Hours",
+    "artist": "The Night Shift Trio",
+    "genre": "Soul",
+    "bpm": 85,
+    "key": "A#"
+  },
+  {
+    "file": "record_02.ogg",
+    "title": "Corner Store Gospel",
+    "artist": "Deacon Lights",
+    "genre": "Gospel",
+    "bpm": 78,
+    "key": "F"
+  },
+  {
+    "file": "record_03.ogg",
+    "title": "Brass Rails",
+    "artist": "Lou Mercer Group",
+    "genre": "Funk",
+    "bpm": 102,
+    "key": "E"
+  },
+  {
+    "file": "record_04.ogg",
+    "title": "Paper Moons",
+    "artist": "Ilse & The Quiet",
+    "genre": "Jazz",
+    "bpm": 92,
+    "key": "D"
+  },
+  {
+    "file": "record_05.ogg",
+    "title": "Late Bus Home",
+    "artist": "Harbor Static",
+    "genre": "Lo-fi",
+    "bpm": 72,
+    "key": "C"
+  },
+  {
+    "file": "record_06.ogg",
+    "title": "Sunday Loan",
+    "artist": "Marvella Kings",
+    "genre": "Soul",
+    "bpm": 95,
+    "key": "G"
+  }
+]

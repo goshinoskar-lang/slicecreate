@@ -1,0 +1,9 @@
+SLICECRATE FOR WINDOWS
+
+1. Double-click install-windows.bat and click "Yes" on the Windows prompt.
+2. In Ableton: Options > Preferences > Plug-Ins > turn on "Use VST3 Plug-in System Folders" > Rescan.
+3. Drag SliceCrate from Plug-Ins onto a MIDI track.
+
+Want to try it without Ableton? Double-click SliceCrate.exe.
+
+Stems (optional): install Python 3.12 from python.org, then double-click setup-stems-windows.bat once.

@@ -1,0 +1,45 @@
+name: Build plugin
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -B build -G "Visual Studio 17 2022" -A x64
+      - name: Build VST3 + standalone
+        run: cmake --build build --config Release --parallel --target SliceCrate_VST3 SliceCrate_Standalone
+      - name: Package
+        shell: pwsh
+        run: |
+          $out = "SliceCrate-Windows"
+          New-Item -ItemType Directory $out | Out-Null
+          Copy-Item -Recurse build/SliceCrate_artefacts/Release/VST3/SliceCrate.vst3 $out/
+          Copy-Item build/SliceCrate_artefacts/Release/Standalone/SliceCrate.exe $out/
+          Copy-Item setup-stems-windows.bat $out/
+          Copy-Item install-windows.bat $out/
+          Copy-Item INSTALL-WINDOWS.txt $out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SliceCrate-Windows
+          path: SliceCrate-Windows
+
+  mac:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DSLICECRATE_COPY_PLUGIN=OFF
+          cmake --build build --config Release -j4 --target SliceCrate_VST3 SliceCrate_AU SliceCrate_Standalone
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SliceCrate-Mac
+          path: |
+            build/SliceCrate_artefacts/Release/VST3
+            build/SliceCrate_artefacts/Release/AU
+            build/SliceCrate_artefacts/Release/Standalone
