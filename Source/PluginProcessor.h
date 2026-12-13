@@ -47,6 +47,8 @@ public:
     void loadFile (const juce::File& file);
     void digRandom (const juce::String& genre);
     void stepRecord (int delta);
+    void goBack();                       // previous record you were on, with its chops
+    bool canGoBack() const { return ! history.empty(); }
     bool isLoading() const { return loading.load(); }
 
     SampleData::Ptr getSample() const;
@@ -95,6 +97,17 @@ private:
     void setSample (SampleData::Ptr s, const std::vector<Slice>* restoredSlices);
     void applySlices (const std::vector<Slice>& slices);
     void startLoad (const Record& r, std::vector<Slice> restoredSlices);
+    void pushHistory();
+
+    struct HistoryEntry
+    {
+        Record record;
+        std::vector<Slice> slices;
+        ChopMode mode;
+        int numSlices;
+        int index;
+    };
+    std::vector<HistoryEntry> history;
     void handleNoteOn (int note, float velocity);
     void handleNoteOff (int note);
     void updateStemGains();

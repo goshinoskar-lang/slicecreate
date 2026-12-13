@@ -40,9 +40,20 @@ void Library::setUserFolder (const juce::File& f)
     rescanUserFolder();
 }
 
+Library::~Library()
+{
+    scanner.removeAllJobs (true, 3000);
+}
+
+void Library::rebuild()
+{
+    records = builtIns;
+    records.addArray (userRecords);
+}
+
 void Library::rescanUserFolder()
 {
-    records.clear();
+    builtIns.clear();
 
     // Built-in records, described by the embedded records.json
     int size = 0;
@@ -61,29 +72,71 @@ void Library::rescanUserFolder()
                 r.genre = v["genre"].toString();
                 r.key = v["key"].toString();
                 r.bpm = (double) v["bpm"];
-                records.add (r);
+                builtIns.add (r);
             }
         }
     }
 
-    // User library: every audio file under the folder (recursive)
-    if (userFolder.isDirectory())
+    rebuild();
+
+    // User library: audio files under the folder (recursive), scanned in the background
+    const int gen = ++scanGeneration;
+    const auto folder = userFolder;
+    juce::WeakReference<Library> weak (this);
+    scanner.removeAllJobs (true, 2000);
+    scanner.addJob ([weak, folder, gen]
     {
-        for (const auto& entry : juce::RangedDirectoryIterator (userFolder, true, audioWildcard(), juce::File::findFiles))
-            records.add (recordForFile (entry.getFile()));
-    }
+        juce::Array<Record> found;
+        if (folder.isDirectory())
+        {
+            auto* job = juce::ThreadPoolJob::getCurrentThreadPoolJob();
+            for (const auto& entry : juce::RangedDirectoryIterator (folder, true, audioWildcard(),
+                                                                     juce::File::findFiles | juce::File::ignoreHiddenFiles))
+            {
+                if ((job != nullptr && job->shouldExit()) || found.size() >= maxUserFiles)
+                    break;
+                found.add (recordForFile (entry.getFile()));
+            }
+        }
+        juce::MessageManager::callAsync ([weak, found, gen]
+        {
+            auto* self = weak.get();
+            if (self == nullptr || gen != self->scanGeneration.load())
+                return;
+            // Keep anything added (e.g. dropped) while the scan ran
+            juce::Array<Record> merged = found;
+            for (auto& r : self->userRecords)
+                if (std::none_of (merged.begin(), merged.end(), [&] (const Record& m) { return m.id == r.id; }))
+                    merged.add (r);
+            self->userRecords = merged;
+            self->rebuild();
+            if (self->onChanged)
+                self->onChanged();
+        });
+    });
 }
 
 juce::File Library::addToCrate (const juce::File& f)
 {
     if (f.isAChildOf (userFolder))
+    {
+        if (indexOf (f.getFullPathName()) < 0)
+        {
+            userRecords.add (recordForFile (f));
+            rebuild();
+        }
         return f;
+    }
     auto dest = userFolder.getChildFile ("Dropped").getChildFile (f.getFileName());
     dest.getParentDirectory().createDirectory();
     if (! dest.existsAsFile() || dest.getSize() != f.getSize())
         if (! f.copyFileTo (dest))
             return f; // couldn't copy: just play it from where it is
-    rescanUserFolder();
+    if (indexOf (dest.getFullPathName()) < 0)
+    {
+        userRecords.add (recordForFile (dest));
+        rebuild();
+    }
     return dest;
 }
 

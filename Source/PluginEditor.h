@@ -63,7 +63,14 @@ private:
     DragMode hitTestSelected (float x) const;
     juce::Rectangle<float> waveArea() const { return getLocalBounds().toFloat().reduced (10.0f, 6.0f).withTrimmedTop (20.0f); }
 
+    void renderBackground (juce::Graphics&, juce::Rectangle<float> bounds);
+    juce::int64 stateKey() const;
+
     SliceCrateProcessor& proc;
+    // The waveform/flags only change when the record or slices do, so they're drawn once
+    // into an image; per-frame repaints just blit it and draw playheads (keeps the UI light).
+    juce::Image cache;
+    juce::int64 cacheKey = 0;
     DragMode dragMode = DragMode::none;
     Slice dragOrigin;
 };
@@ -84,6 +91,11 @@ private:
     SliceCrateProcessor& proc;
     const int index;
     bool pressed = false, dragging = false;
+    // Cached mini-waveform (recomputed only when the slice or record changes)
+    std::vector<float> mags;
+    Slice cachedSlice;
+    const void* cachedSample = nullptr;
+    int cachedWidth = 0;
 };
 
 class SliceCrateEditor : public juce::AudioProcessorEditor,
@@ -120,7 +132,7 @@ private:
     std::unique_ptr<Stepper> pitchStep, volumeStep, modeStep, chopStep, slicesStep, genreStep;
     int genreIndex = 0; // 0 = any
 
-    juce::TextButton digButton { "DIG" }, prevButton { "<" }, nextButton { ">" }, loadButton { "LOAD" }, folderButton { "CRATE" };
+    juce::TextButton digButton { "DIG" }, backButton { "BACK" }, prevButton { "<" }, nextButton { ">" }, loadButton { "LOAD" }, folderButton { "CRATE" };
 
     juce::TextButton rechopButton { "RE-CHOP" }, halfButton { "1/2 LEN" }, doubleButton { "2X LEN" }, leftButton { "< BEAT" },
         rightButton { "BEAT >" }, exportButton { "SHOW WAV" };
@@ -132,7 +144,8 @@ private:
     WaveformView waveform;
     juce::OwnedArray<PadButton> pads;
     int selectedPad = 0;
-    bool wasPlaying = false, dropHover = false;
+    bool wasPlaying = false, dropHover = false, wasBusy = false;
+    std::array<float, SliceCrateProcessor::numPads> lastHeads {};
 
     using ButtonAttachment = juce::AudioProcessorValueTreeState::ButtonAttachment;
     std::unique_ptr<ButtonAttachment> gateAtt, chokeAtt, syncAtt;

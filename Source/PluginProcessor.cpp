@@ -17,6 +17,8 @@ SliceCrateProcessor::SliceCrateProcessor()
     for (auto& g : stemGains)
         g = 1.0f;
 
+    library.onChanged = [this] { sendChangeMessage(); };
+
     // Start with a random built-in record so there's something to play right away
     digRandom ({});
 }
@@ -56,6 +58,31 @@ void SliceCrateProcessor::prepareToPlay (double sampleRate, int)
 }
 
 // ============================================================================ loading
+void SliceCrateProcessor::pushHistory()
+{
+    auto s = getSample();
+    if (s == nullptr)
+        return;
+    HistoryEntry e { s->record, {}, chopMode, numSlices, currentIndex };
+    for (int i = 0; i < activePads.load(); ++i)
+        e.slices.push_back (getPad (i));
+    history.push_back (std::move (e));
+    if (history.size() > 50)
+        history.erase (history.begin());
+}
+
+void SliceCrateProcessor::goBack()
+{
+    if (history.empty())
+        return;
+    auto e = history.back();
+    history.pop_back();
+    chopMode = e.mode;
+    numSlices = e.numSlices;
+    currentIndex = e.index;
+    startLoad (e.record, e.slices);
+}
+
 void SliceCrateProcessor::digRandom (const juce::String& genre)
 {
     auto idx = library.randomIndex (genre, currentIndex, rng);
@@ -75,12 +102,14 @@ void SliceCrateProcessor::loadRecord (int libraryIndex)
 {
     if (! juce::isPositiveAndBelow (libraryIndex, library.getRecords().size()))
         return;
+    pushHistory();
     currentIndex = libraryIndex;
     startLoad (library.getRecords()[libraryIndex], {});
 }
 
 void SliceCrateProcessor::loadFile (const juce::File& file)
 {
+    pushHistory();
     auto inCrate = library.addToCrate (file); // keep dropped songs so DIG finds them later
     currentIndex = library.indexOf (inCrate.getFullPathName());
     startLoad (Library::recordForFile (inCrate), {});

@@ -33,7 +33,7 @@ struct Context
     juce::int64 firstBeat = 0;
     const OnsetEnvelope* onsets = nullptr;
 
-    double samplesPerBeat() const { return sampleRate * 60.0 / bpm; }
+    double samplesPerBeat() const { return sampleRate * 60.0 / juce::jlimit (20.0, 400.0, bpm); }
 };
 
 // Phrases:    random bar-aligned loops of 1, 2 or 4 bars (crate-digging style)

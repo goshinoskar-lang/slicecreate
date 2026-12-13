@@ -117,6 +117,8 @@ juce::int64 findFirstBeat (const OnsetEnvelope& env, double bpm, double sampleRa
     if (o.empty())
         return 0;
     const double framesPerBeat = (env.sampleRate / env.hop) * 60.0 / bpm;
+    if (! std::isfinite (framesPerBeat) || framesPerBeat < 1.0)
+        return 0;
     double bestPhase = 0.0, bestScore = -1.0;
     for (double phase = 0.0; phase < framesPerBeat; phase += 0.5)
     {

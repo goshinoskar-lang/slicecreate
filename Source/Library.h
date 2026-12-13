@@ -37,8 +37,13 @@ class Library
 {
 public:
     Library();
+    ~Library();
 
+    // Built-ins are available immediately; the user folder is scanned on a background
+    // thread (a huge folder must never freeze the host). onChanged fires when it's done.
     void rescanUserFolder();
+    std::function<void()> onChanged;
+    static constexpr int maxUserFiles = 5000;
     const juce::Array<Record>& getRecords() const { return records; }
     juce::StringArray getGenres() const;
 
@@ -61,7 +66,13 @@ public:
     juce::File addToCrate (const juce::File& f);
 
 private:
-    juce::Array<Record> records;
+    void rebuild();
+
+    juce::Array<Record> builtIns, userRecords, records;
     juce::File userFolder;
     std::unique_ptr<juce::PropertiesFile> settings;
+    juce::ThreadPool scanner { 1 };
+    std::atomic<int> scanGeneration { 0 };
+
+    JUCE_DECLARE_WEAK_REFERENCEABLE (Library)
 };

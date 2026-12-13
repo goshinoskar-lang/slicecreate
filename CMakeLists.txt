@@ -108,3 +108,13 @@ if(SLICECRATE_TESTS)
     target_link_libraries(SliceCrateTests PRIVATE SliceCrateRecords juce::juce_audio_utils juce::juce_dsp
         PUBLIC juce::juce_recommended_config_flags)
 endif()
+if(SLICECRATE_TESTS)
+    juce_add_console_app(SliceCratePaintBench PRODUCT_NAME "SliceCratePaintBench")
+    target_sources(SliceCratePaintBench PRIVATE
+        Tests/PaintBench.cpp Source/PluginProcessor.cpp Source/PluginEditor.cpp Source/Library.cpp Source/Chopper.cpp Source/StemSplitter.cpp)
+    target_compile_definitions(SliceCratePaintBench PRIVATE
+        JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_USE_OGGVORBIS=1 JUCE_USE_FLAC=1 JUCE_USE_MP3AUDIOFORMAT=1
+        JucePlugin_Name="SliceCrate" JUCE_MODAL_LOOPS_PERMITTED=1 SLICECRATE_ENABLE_STEMS=1)
+    target_link_libraries(SliceCratePaintBench PRIVATE SliceCrateRecords juce::juce_audio_utils juce::juce_dsp
+        PUBLIC juce::juce_recommended_config_flags)
+endif()

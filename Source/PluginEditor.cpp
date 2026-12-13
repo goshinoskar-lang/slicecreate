@@ -10,10 +10,13 @@ juce::Colour Retro::slice (int i)
     return juce::Colour (cols[i % 8]).withMultipliedBrightness (i >= 8 ? 0.82f : 1.0f);
 }
 
-juce::Font Retro::font (float height, bool bold)
+namespace
 {
-    static juce::Typeface::Ptr regular, heavy;
-    if (regular == nullptr)
+// Shared between editor instances and released with the last one, never at DLL unload
+// (a static Typeface that outlives JUCE can crash the host on exit).
+struct PixelFonts
+{
+    PixelFonts()
     {
         int size = 0;
         if (auto* d = SliceCrateData::getNamedResource ("SilkscreenRegular_ttf", size))
@@ -21,6 +24,14 @@ juce::Font Retro::font (float height, bool bold)
         if (auto* d = SliceCrateData::getNamedResource ("SilkscreenBold_ttf", size))
             heavy = juce::Typeface::createSystemTypefaceFor (d, (size_t) size);
     }
+    juce::Typeface::Ptr regular, heavy;
+};
+} // namespace
+
+juce::Font Retro::font (float height, bool bold)
+{
+    juce::SharedResourcePointer<PixelFonts> fonts;
+    auto regular = fonts->regular, heavy = fonts->heavy;
     auto tf = bold && heavy != nullptr ? heavy : regular;
     if (tf == nullptr)
         return juce::Font (juce::FontOptions (height, juce::Font::bold));
@@ -186,9 +197,54 @@ WaveformView::DragMode WaveformView::hitTestSelected (float x) const
     return DragMode::none;
 }
 
+juce::int64 WaveformView::stateKey() const
+{
+    auto s = proc.getSample();
+    juce::int64 k = (juce::int64) (juce::pointer_sized_int) s.get();
+    k = k * 31 + selectedPad;
+    k = k * 31 + getWidth() * 7919 + getHeight();
+    k = k * 31 + proc.getNumActivePads();
+    k = k * 31 + (proc.isLoading() ? 1 : 0);
+    for (int p = 0; p < proc.getNumActivePads(); ++p)
+    {
+        auto r = proc.getPad (p);
+        k = k * 1000003 + r.start;
+        k = k * 1000003 + r.end;
+    }
+    return k;
+}
+
 void WaveformView::paint (juce::Graphics& g)
 {
-    auto bounds = getLocalBounds().toFloat();
+    const float scale = juce::jmax (1.0f, g.getInternalContext().getPhysicalPixelScaleFactor());
+    const auto key = stateKey() * 31 + (juce::int64) (scale * 100.0f);
+    if (key != cacheKey || ! cache.isValid())
+    {
+        cache = juce::Image (juce::Image::RGB, juce::roundToInt ((float) getWidth() * scale), juce::roundToInt ((float) getHeight() * scale), true);
+        juce::Graphics cg (cache);
+        cg.addTransform (juce::AffineTransform::scale (scale));
+        renderBackground (cg, getLocalBounds().toFloat());
+        cacheKey = key;
+    }
+    g.drawImage (cache, getLocalBounds().toFloat());
+
+    // Live layer: playheads only
+    auto s = proc.getSample();
+    if (s == nullptr)
+        return;
+    const auto total = (juce::int64) s->audio.getNumSamples();
+    auto a = waveArea();
+    g.setColour (Retro::cream);
+    for (int p = 0; p < proc.getNumActivePads(); ++p)
+    {
+        auto head = proc.getPadPlayhead (p);
+        if (head >= 0.0f)
+            g.fillRect (xFor ((juce::int64) head, total) - 1.0f, a.getY(), 2.0f, a.getHeight());
+    }
+}
+
+void WaveformView::renderBackground (juce::Graphics& g, juce::Rectangle<float> bounds)
+{
     Retro::bevel (g, bounds, false, Retro::panel);
     g.setColour (Retro::scopeBg);
     g.fillRect (bounds.reduced (4.0f));
@@ -251,15 +307,20 @@ void WaveformView::paint (juce::Graphics& g)
         if (r.length() <= 0)
             continue;
         auto x = xFor (r.start, total);
-        for (bool moved = true; moved;)
+        // Bounded on purpose: comparing against the exact float step (x = t + 19, then
+        // |t - x| < 19) can stay true through rounding and spin forever. That infinite loop
+        // was the "freeze then quit" bug when two slices started at the same spot.
+        for (size_t pass = 0; pass <= taken.size(); ++pass)
         {
-            moved = false;
+            bool moved = false;
             for (auto t : taken)
-                if (std::abs (t - x) < 19.0f)
+                if (std::abs (t - x) < 18.0f)
                 {
                     x = t + 19.0f;
                     moved = true;
                 }
+            if (! moved)
+                break;
         }
         taken.push_back (x);
         juce::Rectangle<float> flag (x - 1.0f, 6.0f, 18.0f, 16.0f);
@@ -268,16 +329,6 @@ void WaveformView::paint (juce::Graphics& g)
         g.setColour (Retro::frame);
         g.setFont (Retro::font (12.0f));
         g.drawText (juce::String (p + 1), flag, juce::Justification::centred);
-    }
-
-    for (int p = 0; p < proc.getNumActivePads(); ++p)
-    {
-        auto head = proc.getPadPlayhead (p);
-        if (head >= 0.0f)
-        {
-            g.setColour (Retro::cream);
-            g.fillRect (xFor ((juce::int64) head, total) - 1.0f, a.getY(), 2.0f, a.getHeight());
-        }
     }
 
     g.setColour (Retro::waveDim.brighter (0.6f));
@@ -398,15 +449,31 @@ void PadButton::paint (juce::Graphics& g)
     {
         auto wave = scope.reduced (3.0f, 3.0f);
         const int w = juce::jmax (1, (int) wave.getWidth());
-        std::vector<float> mags ((size_t) w);
-        float mx = 0.001f;
-        for (int px = 0; px < w; ++px)
+        if (cachedSample != s.get() || cachedSlice.start != slice.start || cachedSlice.end != slice.end || cachedWidth != w)
         {
-            auto a0 = slice.start + slice.length() * px / w;
-            auto b0 = juce::jmin (juce::jmax (a0 + 1, slice.start + slice.length() * (px + 1) / w), (juce::int64) s->audio.getNumSamples());
-            mags[(size_t) px] = a0 < b0 ? s->audio.getMagnitude (0, (int) a0, (int) (b0 - a0)) : 0.0f;
-            mx = juce::jmax (mx, mags[(size_t) px]);
+            // Scan the slice once (subsampled for long slices) and normalise
+            mags.assign ((size_t) w, 0.0f);
+            const float* d = s->audio.getReadPointer (0);
+            const auto len = (juce::int64) s->audio.getNumSamples();
+            float peak = 0.001f;
+            for (int px = 0; px < w; ++px)
+            {
+                auto a0 = juce::jmin (len, slice.start + slice.length() * px / w);
+                auto b0 = juce::jmin (len, juce::jmax (a0 + 1, slice.start + slice.length() * (px + 1) / w));
+                const auto stride = juce::jmax ((juce::int64) 1, (b0 - a0) / 256);
+                float m = 0.0f;
+                for (auto i = a0; i < b0; i += stride)
+                    m = juce::jmax (m, std::abs (d[i]));
+                mags[(size_t) px] = m;
+                peak = juce::jmax (peak, m);
+            }
+            for (auto& m : mags)
+                m /= peak;
+            cachedSample = s.get();
+            cachedSlice = slice;
+            cachedWidth = w;
         }
+        const float mx = 1.0f;
         const float mid = wave.getCentreY(), halfH = wave.getHeight() * 0.5f;
         for (int px = 0; px < w; ++px)
         {
@@ -501,11 +568,15 @@ SliceCrateEditor::SliceCrateEditor (SliceCrateProcessor& p)
     for (auto* s : { pitchStep.get(), volumeStep.get(), modeStep.get(), chopStep.get(), slicesStep.get(), genreStep.get() })
         addAndMakeVisible (s);
 
-    for (auto* b : { &digButton, &prevButton, &nextButton, &loadButton, &folderButton, &rechopButton, &halfButton,
+    for (auto* b : { &backButton, &digButton, &prevButton, &nextButton, &loadButton, &folderButton, &rechopButton, &halfButton,
                      &doubleButton, &leftButton, &rightButton, &exportButton })
         addAndMakeVisible (b);
     digButton.setTooltip ("Pull a random record from the crate");
     digButton.onClick = [this] { proc.digRandom (genreIndex == 0 ? juce::String() : genres()[genreIndex - 1]); };
+    backButton.onClick = [this] { proc.goBack(); };
+    backButton.setTooltip ("Go back to the previous record you were on, with its chops");
+    prevButton.setTooltip ("Previous record in the crate");
+    nextButton.setTooltip ("Next record in the crate");
     prevButton.onClick = [this] { proc.stepRecord (-1); };
     nextButton.onClick = [this] { proc.stepRecord (1); };
     loadButton.onClick = [this] { openFile(); };
@@ -564,6 +635,8 @@ SliceCrateEditor::SliceCrateEditor (SliceCrateProcessor& p)
     }
     selectPad (0);
     refreshStemButtons();
+    backButton.setEnabled (proc.canGoBack());
+    lastHeads.fill (-1.0f);
 
     proc.addChangeListener (this);
     setSize (1060, StemSplitter::isEnabled() ? 800 : 756);
@@ -682,23 +755,34 @@ void SliceCrateEditor::filesDropped (const juce::StringArray& files, int, int)
 
 void SliceCrateEditor::changeListenerCallback (juce::ChangeBroadcaster*)
 {
+    backButton.setEnabled (proc.canGoBack());
     refreshStemButtons();
     repaint();
 }
 
 void SliceCrateEditor::timerCallback()
 {
+    // Only repaint what actually moved: playing pads + the waveform's playheads
     bool playing = false;
     for (int p = 0; p < SliceCrateProcessor::numPads; ++p)
-        playing = playing || proc.getPadPlayhead (p) >= 0.0f;
-    if (playing || wasPlaying || proc.isLoading() || proc.isSplitting())
     {
-        waveform.repaint();
-        for (auto* pad : pads)
-            pad->repaint();
-        repaint (progressBar);
+        const float head = proc.getPadPlayhead (p);
+        playing = playing || head >= 0.0f;
+        if (head >= 0.0f || lastHeads[(size_t) p] >= 0.0f)
+            pads[p]->repaint();
+        lastHeads[(size_t) p] = head;
     }
+    if (playing || wasPlaying)
+        waveform.repaint();
     wasPlaying = playing;
+
+    const bool busy = proc.isLoading() || proc.isSplitting();
+    if (busy || wasBusy)
+    {
+        repaint (progressBar);
+        repaint (headerArea);
+    }
+    wasBusy = busy;
 }
 
 void SliceCrateEditor::paint (juce::Graphics& g)
@@ -824,6 +908,8 @@ void SliceCrateEditor::resized()
     nextButton.setBounds (hb.removeFromRight (50));
     hb.removeFromRight (gap);
     prevButton.setBounds (hb.removeFromRight (50));
+    hb.removeFromRight (gap * 3);
+    backButton.setBounds (hb.removeFromRight (110));
     area.removeFromTop (gap);
 
     // Name bar with LOAD / CRATE
