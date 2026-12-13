@@ -4,6 +4,9 @@ on:
   push:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   windows:
     runs-on: windows-latest
@@ -23,10 +26,23 @@ jobs:
           Copy-Item setup-stems-windows.bat $out/
           Copy-Item install-windows.bat $out/
           Copy-Item INSTALL-WINDOWS.txt $out/
+          Compress-Archive -Path $out -DestinationPath SliceCrate-Windows.zip
       - uses: actions/upload-artifact@v4
         with:
           name: SliceCrate-Windows
           path: SliceCrate-Windows
+      # Easy download link: Releases > "Latest build" > SliceCrate-Windows.zip
+      - name: Publish download
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Latest build
+          prerelease: true
+          files: SliceCrate-Windows.zip
+          body: |
+            Windows: download SliceCrate-Windows.zip, unzip it, double-click install-windows.bat.
+            Then in Ableton: Options > Preferences > Plug-Ins > "Use VST3 Plug-in System Folders" on > Rescan.
 
   mac:
     runs-on: macos-latest
