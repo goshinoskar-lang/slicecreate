@@ -34,6 +34,7 @@ public:
     void resized() override;
     void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
     int labelWidth = 150;
+    void setLabel (const juce::String& l) { label = l; repaint(); }
 
 private:
     juce::String label;
@@ -136,7 +137,9 @@ private:
 
     juce::TextButton rechopButton { "RE-CHOP" }, halfButton { "1/2 LEN" }, doubleButton { "2X LEN" }, leftButton { "< BEAT" },
         rightButton { "BEAT >" }, exportButton { "SHOW WAV" };
-    juce::ToggleButton gateToggle { "GATE" }, chokeToggle { "CHOKE" }, syncToggle { "SYNC" };
+    juce::ToggleButton gateToggle { "GATE" }, chokeToggle { "CHOKE" }, syncToggle { "SYNC" }, linkToggle { "LINK" }, lockToggle { "LOCK" };
+    juce::TextButton sampleTab { "SAMPLE" }, drumTab { "DRUMS" };
+    void refreshDeck();
 
     std::array<juce::TextButton, StemSplitter::numStems> stemButtons, soloButtons;
     juce::TextButton splitButton { "SPLIT STEMS" };
@@ -145,10 +148,11 @@ private:
     juce::OwnedArray<PadButton> pads;
     int selectedPad = 0;
     bool wasPlaying = false, dropHover = false, wasBusy = false;
+    int lastDeckBits = 0;
     std::array<float, SliceCrateProcessor::numPads> lastHeads {};
 
     using ButtonAttachment = juce::AudioProcessorValueTreeState::ButtonAttachment;
-    std::unique_ptr<ButtonAttachment> gateAtt, chokeAtt, syncAtt;
+    std::unique_ptr<ButtonAttachment> gateAtt, chokeAtt, syncAtt, linkAtt, lockAtt;
     std::unique_ptr<juce::FileChooser> chooser;
 
     juce::Rectangle<int> headerArea, nameBar, progressBar, stemsArea;

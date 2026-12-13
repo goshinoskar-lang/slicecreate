@@ -72,6 +72,7 @@ void Library::rescanUserFolder()
                 r.genre = v["genre"].toString();
                 r.key = v["key"].toString();
                 r.bpm = (double) v["bpm"];
+                r.drums = v["kind"].toString() == "drums";
                 builtIns.add (r);
             }
         }
@@ -166,12 +167,30 @@ int Library::indexOf (const juce::String& id) const
     return -1;
 }
 
-int Library::randomIndex (const juce::String& genre, int current, juce::Random& rng) const
+int Library::stepIndex (int current, int delta, int drums) const
+{
+    const int n = records.size();
+    if (n == 0)
+        return -1;
+    int i = current < 0 ? (delta > 0 ? -1 : 0) : current;
+    for (int tries = 0; tries < n; ++tries)
+    {
+        i = (i + delta + n) % n;
+        if (drums < 0 || records.getReference (i).drums == (drums == 1))
+            return i;
+    }
+    return current;
+}
+
+int Library::randomIndex (const juce::String& genre, int current, juce::Random& rng, int drums) const
 {
     juce::Array<int> candidates;
     for (int i = 0; i < records.size(); ++i)
-        if ((genre.isEmpty() || records.getReference (i).genre == genre) && i != current)
+    {
+        const auto& r = records.getReference (i);
+        if ((genre.isEmpty() || r.genre == genre) && i != current && (drums < 0 || r.drums == (drums == 1)))
             candidates.add (i);
+    }
     if (candidates.isEmpty())
         return current;
     return candidates[rng.nextInt (candidates.size())];

@@ -172,6 +172,14 @@ def drum_pattern(style):
         k = [1, 0, 0, 0.6, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0.5, 0, 0]
         s = [0, 0, 0, 0, 1, 0, 0, 0.3, 0, 0.3, 0, 0, 1, 0, 0, 0.4]
         h = [0.8, 0.4] * 8
+    elif style == "break":  # busy syncopated breakbeat (original pattern)
+        k = [1, 0, 0.7, 0, 0, 0, 0, 0, 0, 0, 1, 0.6, 0, 0, 0, 0]
+        s = [0, 0, 0, 0, 1, 0, 0, 0.4, 0, 0.5, 0, 0, 1, 0, 0, 0.6]
+        h = [0.7, 0.3, 0.7, 0.3] * 4
+    elif style == "halftime":
+        k = [1, 0, 0, 0, 0, 0, 0, 0.6, 0, 0, 0, 0, 0, 0, 0.8, 0]
+        s = [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]
+        h = [0.6, 0.3, 0.5, 0.3, 0.6, 0.3, 0.5, 0.5] * 2
     else:  # brush
         k = [0.6, 0, 0, 0, 0, 0, 0, 0, 0.5, 0, 0, 0, 0, 0, 0, 0]
         s = [0, 0, 0, 0, 0.7, 0, 0, 0, 0, 0, 0, 0, 0.7, 0, 0, 0]
@@ -243,6 +251,46 @@ def render(rec, bars=8):
     return np.stack([left, right], axis=1)
 
 
+BREAKS = [
+    dict(title="Crate Break No. 1", artist="SliceCrate Drums", bpm=90, style="boom", swing=0.16),
+    dict(title="Funky Stairs", artist="SliceCrate Drums", bpm=100, style="funk", swing=0.06),
+    dict(title="Rolling Thunder Break", artist="SliceCrate Drums", bpm=96, style="break", swing=0.1),
+    dict(title="Lazy Sunday Kit", artist="SliceCrate Drums", bpm=84, style="lazy", swing=0.2),
+    dict(title="Half Step", artist="SliceCrate Drums", bpm=140, style="halftime", swing=0.0),
+    dict(title="Brushes After Hours", artist="SliceCrate Drums", bpm=92, style="brush", swing=0.22),
+]
+
+
+def render_break(br, bars=4):
+    """Drums only, with a small fill on the last bar. Dusty like the records."""
+    beat = 60 / br["bpm"]
+    bar = 4 * beat
+    n = int((bars * bar + 0.6) * SR)
+    out = np.zeros(n)
+    k, s, h = drum_pattern(br["style"])
+    K = kick(1.1)
+    S = snare(bright=3500 if br["style"] == "brush" else 6500)
+    H, HO = hat(), hat(True)
+    for b in range(bars):
+        for st in range(16):
+            t0 = b * bar + st * beat / 4 + (br["swing"] * beat / 4 if st % 2 else 0)
+            v = 0.85 + 0.15 * rng.random()
+            fill = b == bars - 1 and st >= 12
+            if k[st]:
+                place(out, K * k[st] * v, t0)
+            if s[st] or (fill and st % 1 == 0 and rng.random() < 0.7):
+                place(out, S * (s[st] or 0.55) * v, t0 + 0.003)
+            if h[st] and not fill:
+                place(out, (HO if st == 14 and br["style"] in ("funk", "break") else H) * h[st] * v, t0)
+    out = fft_filter(out, lo=30, hi=11000, slope=1.5)
+    out = np.tanh(1.6 * out / (np.abs(out).max() + 1e-9))
+    hiss = fft_filter(rng.standard_normal(n), lo=3000, hi=10000) * 0.004
+    out = out * 0.9 + hiss
+    out = out / np.abs(out).max() * 0.89
+    d = int(0.0005 * SR)
+    return np.stack([out, np.concatenate([np.zeros(d), out[:-d]])], axis=1)
+
+
 def write_wav(path, data):
     pcm = (np.clip(data, -1, 1) * 32767).astype("<i2")
     with wave.open(str(path), "wb") as w:
@@ -261,6 +309,12 @@ def main():
         write_wav(out / f"{fname}.wav", render(rec))
         meta.append({"file": fname + ".ogg", **{k: rec[k] for k in ("title", "artist", "genre", "bpm", "key")}})
         print("wrote", fname, rec["title"])
+    for i, br in enumerate(BREAKS):
+        fname = f"break_{i + 1:02d}"
+        write_wav(out / f"{fname}.wav", render_break(br))
+        meta.append({"file": fname + ".ogg", "title": br["title"], "artist": br["artist"], "genre": "Breaks",
+                     "bpm": br["bpm"], "key": "", "kind": "drums"})
+        print("wrote", fname, br["title"])
     (out / "records.json").write_text(json.dumps(meta, indent=2))
 
 

@@ -39,7 +39,7 @@ int main()
     auto& recs = p.getLibrary().getRecords();
     int builtIns = 0;
     for (auto& r : recs) builtIns += r.builtIn ? 1 : 0;
-    CHECK (builtIns == 6, "6 built-in records found (got " << builtIns << ")");
+    CHECK (builtIns == 12, "12 built-in records + breaks found (got " << builtIns << ")");
 
     for (int i = 0; i < recs.size(); ++i)
     {
@@ -48,11 +48,12 @@ int main()
         p.loadRecord (i);
         pump (p);
         auto s = p.getSample();
-        CHECK (s != nullptr && s->audio.getNumSamples() > 44100 * 10, r.title << " loads (" << (s ? s->audio.getNumSamples() / s->sampleRate : 0) << " s)");
+        CHECK (s != nullptr && s->audio.getNumSamples() > 44100 * (r.drums ? 5 : 10), r.title << " loads (" << (s ? s->audio.getNumSamples() / s->sampleRate : 0) << " s)");
         if (s == nullptr) continue;
 
         // Tempo estimate as if we didn't know it
         auto est = Chopper::estimateTempo (s->onsets);
+        if (! r.drums) // breaks carry their tempo; half-time ones fool the estimator by design
         CHECK (std::abs (est - r.bpm) < 2.0, r.title << ": estimated " << est << " BPM vs real " << r.bpm);
 
         for (int m = 0; m < 3; ++m)
@@ -70,6 +71,40 @@ int main()
         }
         float peak = render (p, SliceCrateProcessor::baseNote, 40);
         CHECK (peak > 0.05f && peak < 2.0f, r.title << ": pad 1 plays (peak " << peak << ")");
+    }
+
+    // Drums deck + LINK
+    {
+        p.setEditDeck (SliceCrateProcessor::drumDeck);
+        pump (p);
+        CHECK (p.getSample() != nullptr && p.getSample()->record.drums, "drums deck starts with a break: " << (p.getSample() ? p.getSample()->record.title : juce::String()));
+        float drumPeak = render (p, SliceCrateProcessor::baseNoteFor (SliceCrateProcessor::drumDeck), 40);
+        CHECK (drumPeak > 0.05f, "drum pad 1 (E2) plays (peak " << drumPeak << ")");
+        p.setLinkPad (0);
+        p.setEditDeck (SliceCrateProcessor::sampleDeck);
+
+        // Sample pad alone vs with LINK: drums add energy
+        juce::AudioBuffer<float> buf (2, 512);
+        auto energy = [&] (bool link)
+        {
+            p.params.getParameter ("link")->setValueNotifyingHost (link ? 1.0f : 0.0f);
+            juce::MidiBuffer midi;
+            double e = 0;
+            for (int b = 0; b < 60; ++b)
+            {
+                midi.clear();
+                if (b == 0) midi.addEvent (juce::MidiMessage::noteOn (1, SliceCrateProcessor::baseNote, (juce::uint8) 100), 0);
+                if (b == 59) midi.addEvent (juce::MidiMessage::noteOff (1, SliceCrateProcessor::baseNote), 0);
+                p.processBlock (buf, midi);
+                for (int i = 0; i < 512; ++i) e += buf.getSample (0, i) * buf.getSample (0, i);
+            }
+            return e;
+        };
+        double plain = energy (false), linked = energy (true);
+        CHECK (linked > plain * 1.1, "LINK mixes drums under the sample pad (energy " << plain << " -> " << linked << ")");
+        auto lf = p.exportPad (0);
+        CHECK (lf.getFileName().contains ("+ drums") && lf.existsAsFile(), "export with LINK bounces sample + drums: " << lf.getFileName());
+        p.params.getParameter ("link")->setValueNotifyingHost (0.0f);
     }
 
     // Export a slice and read it back

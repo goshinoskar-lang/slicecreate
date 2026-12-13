@@ -46,5 +46,59 @@
     "genre": "Soul",
     "bpm": 95,
     "key": "G"
+  },
+  {
+    "file": "break_01.ogg",
+    "title": "Crate Break No. 1",
+    "artist": "SliceCrate Drums",
+    "genre": "Breaks",
+    "bpm": 90,
+    "key": "",
+    "kind": "drums"
+  },
+  {
+    "file": "break_02.ogg",
+    "title": "Funky Stairs",
+    "artist": "SliceCrate Drums",
+    "genre": "Breaks",
+    "bpm": 100,
+    "key": "",
+    "kind": "drums"
+  },
+  {
+    "file": "break_03.ogg",
+    "title": "Rolling Thunder Break",
+    "artist": "SliceCrate Drums",
+    "genre": "Breaks",
+    "bpm": 96,
+    "key": "",
+    "kind": "drums"
+  },
+  {
+    "file": "break_04.ogg",
+    "title": "Lazy Sunday Kit",
+    "artist": "SliceCrate Drums",
+    "genre": "Breaks",
+    "bpm": 84,
+    "key": "",
+    "kind": "drums"
+  },
+  {
+    "file": "break_05.ogg",
+    "title": "Half Step",
+    "artist": "SliceCrate Drums",
+    "genre": "Breaks",
+    "bpm": 140,
+    "key": "",
+    "kind": "drums"
+  },
+  {
+    "file": "break_06.ogg",
+    "title": "Brushes After Hours",
+    "artist": "SliceCrate Drums",
+    "genre": "Breaks",
+    "bpm": 92,
+    "key": "",
+    "kind": "drums"
   }
 ]

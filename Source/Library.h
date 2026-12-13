@@ -12,6 +12,7 @@ struct Record
     juce::String title, artist, genre, key;
     double bpm = 0.0;       // 0 = unknown, estimate on load
     bool builtIn = false;
+    bool drums = false;     // a drum break (goes to the DRUMS deck)
 
     juce::File getFile() const { return builtIn ? juce::File() : juce::File (id); }
 };
@@ -48,8 +49,11 @@ public:
     juce::StringArray getGenres() const;
 
     int indexOf (const juce::String& id) const;
-    // Pick a random record, optionally filtered by genre ("" = any), avoiding `current`.
-    int randomIndex (const juce::String& genre, int current, juce::Random& rng) const;
+    // Pick a random record, optionally filtered by genre ("" = any) and kind
+    // (drums: 1 = only breaks, 0 = only music, -1 = either), avoiding `current`.
+    int randomIndex (const juce::String& genre, int current, juce::Random& rng, int drums = -1) const;
+    // Next/previous record of the same kind
+    int stepIndex (int current, int delta, int drums) const;
 
     juce::File getUserFolder() const { return userFolder; }
     void setUserFolder (const juce::File& f);

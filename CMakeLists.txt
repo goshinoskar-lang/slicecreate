@@ -58,6 +58,12 @@ juce_add_binary_data(SliceCrateRecords
         Resources/Records/record_04.ogg
         Resources/Records/record_05.ogg
         Resources/Records/record_06.ogg
+        Resources/Records/break_01.ogg
+        Resources/Records/break_02.ogg
+        Resources/Records/break_03.ogg
+        Resources/Records/break_04.ogg
+        Resources/Records/break_05.ogg
+        Resources/Records/break_06.ogg
         Resources/Fonts/Silkscreen-Regular.ttf
         Resources/Fonts/Silkscreen-Bold.ttf)
 

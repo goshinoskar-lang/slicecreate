@@ -436,8 +436,14 @@ void PadButton::paint (juce::Graphics& g)
     g.drawText (juce::String (index + 1), tag, juce::Justification::centred);
     g.setColour (Retro::ink);
     g.setFont (Retro::font (12.0f, false));
-    g.drawText (juce::MidiMessage::getMidiNoteName (SliceCrateProcessor::baseNote + index, true, true, 3),
+    g.drawText (juce::MidiMessage::getMidiNoteName (SliceCrateProcessor::baseNoteFor (proc.getEditDeck()) + index, true, true, 3),
                 top, juce::Justification::centredRight);
+    if (active && proc.getEditDeck() == SliceCrateProcessor::drumDeck && index == proc.getLinkPad())
+    {
+        g.setColour (Retro::led.darker (0.3f));
+        g.drawText ("LINK", top.withTrimmedLeft (4.0f), juce::Justification::centredLeft);
+        g.setColour (Retro::ink);
+    }
 
     // Little black scope with the slice
     auto scope = inner.withTrimmedTop (4.0f).withTrimmedBottom (16.0f);
@@ -545,8 +551,22 @@ SliceCrateEditor::SliceCrateEditor (SliceCrateProcessor& p)
         };
     };
     pitchStep = std::make_unique<Stepper> ("PITCH", paramText ("pitch"), [this] (int d) { stepParam ("pitch", d); });
-    volumeStep = std::make_unique<Stepper> ("VOLUME", paramText ("gain"), [this] (int d) { stepParam ("gain", d); });
-    modeStep = std::make_unique<Stepper> ("MODE", paramText ("mode"), [this] (int d) { stepParam ("mode", d); });
+    auto deckParam = [this] (const char* sampleId, const char* drumId)
+    {
+        return [this, sampleId, drumId] { return proc.getEditDeck() == SliceCrateProcessor::drumDeck ? juce::String (drumId) : juce::String (sampleId); };
+    };
+    auto volId = deckParam ("gain", "drumGain"), modeId = deckParam ("mode", "drumMode");
+    volumeStep = std::make_unique<Stepper> (
+        "VOLUME",
+        [this, volId]
+        {
+            auto* prm = proc.params.getParameter (volId());
+            return (prm->getCurrentValueAsText() + " " + prm->getLabel()).trim().toUpperCase();
+        },
+        [this, volId] (int d) { stepParam (volId(), d); });
+    modeStep = std::make_unique<Stepper> (
+        "MODE", [this, modeId] { return proc.params.getParameter (modeId())->getCurrentValueAsText().toUpperCase(); },
+        [this, modeId] (int d) { stepParam (modeId(), d); });
     chopStep = std::make_unique<Stepper> (
         "CHOP",
         [this]
@@ -593,8 +613,23 @@ SliceCrateEditor::SliceCrateEditor (SliceCrateProcessor& p)
             f.revealToUser();
     };
 
-    for (auto* t : { &gateToggle, &chokeToggle, &syncToggle })
+    for (auto* t : { &gateToggle, &chokeToggle, &syncToggle, &linkToggle, &lockToggle })
         addAndMakeVisible (t);
+    linkToggle.setTooltip ("Playing a sample pad also runs the LINK drum loop (pick it on the DRUMS deck)");
+    lockToggle.setTooltip ("Drums follow the sample's tempo (and pitch), tape style");
+    linkAtt = std::make_unique<ButtonAttachment> (proc.params, "link", linkToggle);
+    lockAtt = std::make_unique<ButtonAttachment> (proc.params, "lock", lockToggle);
+
+    for (auto* t : { &sampleTab, &drumTab })
+    {
+        t->setClickingTogglesState (false);
+        t->getProperties().set ("dark", true);
+        addAndMakeVisible (t);
+    }
+    sampleTab.setTooltip ("Edit the sample deck (MIDI C1-D#2)");
+    drumTab.setTooltip ("Edit the drums deck (MIDI E2-G3)");
+    sampleTab.onClick = [this] { proc.setEditDeck (SliceCrateProcessor::sampleDeck); refreshDeck(); };
+    drumTab.onClick = [this] { proc.setEditDeck (SliceCrateProcessor::drumDeck); refreshDeck(); };
     gateToggle.setTooltip ("One-shot mode: stop when the key is released");
     chokeToggle.setTooltip ("A new pad cuts off the one that's playing");
     syncToggle.setTooltip ("Speed the record up/down (tape style) to your DAW's tempo");
@@ -635,8 +670,8 @@ SliceCrateEditor::SliceCrateEditor (SliceCrateProcessor& p)
     }
     selectPad (0);
     refreshStemButtons();
-    backButton.setEnabled (proc.canGoBack());
     lastHeads.fill (-1.0f);
+    refreshDeck();
 
     proc.addChangeListener (this);
     setSize (1060, StemSplitter::isEnabled() ? 800 : 756);
@@ -662,7 +697,7 @@ void SliceCrateEditor::stepParam (const juce::String& id, int dir)
     const auto& range = prm->getNormalisableRange();
     const float stepSize = id == "gain" ? 1.0f : 1.0f;
     auto v = juce::jlimit (range.start, range.end, range.convertFrom0to1 (prm->getValue()) + (float) dir * stepSize);
-    if (id == "mode") // wrap around for choices
+    if (id == "mode" || id == "drumMode") // wrap around for choices
         v = (float) (((int) range.convertFrom0to1 (prm->getValue()) + dir + 2) % 2);
     prm->beginChangeGesture();
     prm->setValueNotifyingHost (range.convertTo0to1 (v));
@@ -687,9 +722,27 @@ void SliceCrateEditor::refreshStemButtons()
     splitButton.setButtonText (proc.isSplitting() ? "SPLITTING..." : has ? "SPLIT DONE" : "SPLIT STEMS");
 }
 
+void SliceCrateEditor::refreshDeck()
+{
+    const bool drums = proc.getEditDeck() == SliceCrateProcessor::drumDeck;
+    sampleTab.setToggleState (! drums, juce::dontSendNotification);
+    drumTab.setToggleState (drums, juce::dontSendNotification);
+    volumeStep->setLabel (drums ? "DRUM VOL" : "VOLUME");
+    modeStep->setLabel (drums ? "DRUM MODE" : "MODE");
+    genreIndex = 0;
+    lastHeads.fill (-1.0f);
+    backButton.setEnabled (proc.canGoBack());
+    refreshStemButtons();
+    selectPad (drums ? proc.getLinkPad() : 0);
+    for (auto* c : getChildren())
+        c->repaint();
+}
+
 void SliceCrateEditor::selectPad (int p)
 {
     selectedPad = juce::jlimit (0, SliceCrateProcessor::numPads - 1, p);
+    if (proc.getEditDeck() == SliceCrateProcessor::drumDeck && p < proc.getNumActivePads())
+        proc.setLinkPad (selectedPad); // the selected drum pad is the one LINK plays
     waveform.selectedPad = selectedPad;
     for (auto* pad : pads)
         pad->selected = false;
@@ -775,6 +828,10 @@ void SliceCrateEditor::timerCallback()
     if (playing || wasPlaying)
         waveform.repaint();
     wasPlaying = playing;
+    const int deckBits = (proc.isDeckPlaying (0) ? 1 : 0) | (proc.isDeckPlaying (1) ? 2 : 0);
+    if (deckBits != lastDeckBits)
+        repaint (nameBar);
+    lastDeckBits = deckBits;
 
     const bool busy = proc.isLoading() || proc.isSplitting();
     if (busy || wasBusy)
@@ -793,14 +850,11 @@ void SliceCrateEditor::paint (juce::Graphics& g)
     Retro::bevel (g, headerArea.toFloat(), true);
     auto h = headerArea.reduced (16, 10).toFloat();
     auto logo = h.removeFromTop (52.0f);
-    g.setFont (Retro::font (48.0f));
+    g.setFont (Retro::font (36.0f));
     g.setColour (Retro::ink);
     g.drawText ("SLICECRATE", logo.translated (3.0f, 3.0f), juce::Justification::centredLeft);
     g.setColour (Retro::cream);
     g.drawText ("SLICECRATE", logo, juce::Justification::centredLeft);
-    g.setColour (Retro::shadow);
-    g.setFont (Retro::font (12.0f, false));
-    g.drawText ("CRATE DIGGING SAMPLER", logo.withTrimmedRight (4.0f), juce::Justification::bottomRight);
 
     h.removeFromTop (8.0f);
     auto s = proc.getSample();
@@ -830,12 +884,27 @@ void SliceCrateEditor::paint (juce::Graphics& g)
     Retro::bevel (g, nameBar.toFloat(), true);
     auto nb = nameBar.toFloat().reduced (14.0f, 0.0f);
     juce::String name = s != nullptr ? s->record.title : juce::String ("---");
-    Retro::embossed (g, "SAMPLENAME:", nb, juce::Justification::centredLeft, 20.0f);
-    g.setFont (Retro::font (20.0f));
-    g.setColour (Retro::ink);
-    g.drawText (name.toUpperCase() + "  /  PAD " + juce::String (selectedPad + 1) + "  " +
-                    (proc.getPad (selectedPad).length() > 0 ? Chopper::describeLength (proc.getPad (selectedPad), proc.getChopContext()).toUpperCase() : juce::String()),
-                nb.withTrimmedLeft (210.0f), juce::Justification::centredLeft, true);
+    juce::ignoreUnused (name);
+    auto titleOf = [this] (int d)
+    {
+        auto smp = proc.getSampleOf (d);
+        return smp != nullptr ? smp->record.title.toUpperCase() : juce::String ("---");
+    };
+    auto half = nb.withWidth (nb.getWidth() * 0.5f);
+    for (int d = 0; d < SliceCrateProcessor::numDecks; ++d)
+    {
+        auto area = d == 0 ? half : nb.withTrimmedLeft (half.getWidth());
+        const bool editing = proc.getEditDeck() == d;
+        const bool playing = proc.isDeckPlaying (d);
+        auto led = area.removeFromLeft (14.0f).withSizeKeepingCentre (10.0f, 10.0f);
+        g.setColour (playing ? Retro::led : Retro::ledOff);
+        g.fillRect (led);
+        area.removeFromLeft (8.0f);
+        Retro::embossed (g, d == 0 ? "SAMPLE:" : "DRUMS:", area, juce::Justification::centredLeft, 16.0f);
+        g.setFont (Retro::font (16.0f, editing));
+        g.setColour (editing ? Retro::ink : Retro::ink.withAlpha (0.6f));
+        g.drawText (titleOf (d), area.withTrimmedLeft (d == 0 ? 112.0f : 100.0f), juce::Justification::centredLeft, true);
+    }
 
     // Green bar under the scope: selected region on the record, or split progress
     g.setColour (Retro::scopeBg);
@@ -870,7 +939,7 @@ void SliceCrateEditor::paint (juce::Graphics& g)
 
     g.setColour (Retro::panel.darker (0.2f));
     g.setFont (Retro::font (12.0f, false));
-    g.drawText ("MIDI C1-D#2 = PADS 1-16  /  DRAG A PAD INTO YOUR DAW  /  DROP MP3S HERE TO ADD TO THE CRATE  /  SHIFT-DRAG = NO SNAP",
+    g.drawText ("MIDI C1-D#2 = SAMPLE PADS  /  E2-G3 = DRUM PADS  /  DRAG A PAD INTO YOUR DAW  /  DROP MP3S HERE  /  SHIFT-DRAG = NO SNAP",
                 getLocalBounds().removeFromBottom (22).reduced (12, 0), juce::Justification::centredLeft);
 }
 
@@ -902,6 +971,10 @@ void SliceCrateEditor::resized()
     }
     top.removeFromLeft (gap);
     headerArea = top;
+    auto tabs = top.reduced (14, 12).removeFromTop (40);
+    drumTab.setBounds (tabs.removeFromRight (120));
+    tabs.removeFromRight (gap);
+    sampleTab.setBounds (tabs.removeFromRight (120));
     auto hb = top.reduced (14, 12).removeFromBottom (44);
     digButton.setBounds (hb.removeFromRight (170));
     hb.removeFromRight (gap);
@@ -939,7 +1012,7 @@ void SliceCrateEditor::resized()
         area.removeFromTop (gap);
     };
     row ({ &gateToggle, &chokeToggle, &syncToggle, &rechopButton, &exportButton });
-    row ({ &halfButton, &doubleButton, &leftButton, &rightButton });
+    row ({ &halfButton, &doubleButton, &leftButton, &rightButton, &linkToggle, &lockToggle });
 
     if (StemSplitter::isEnabled())
     {

@@ -12,15 +12,25 @@ SliceCrateProcessor::SliceCrateProcessor()
     gateParam = params.getRawParameterValue ("gate");
     chokeParam = params.getRawParameterValue ("choke");
     syncParam = params.getRawParameterValue ("sync");
-    for (auto& p : padPlayhead)
-        p = -1.0f;
-    for (auto& g : stemGains)
-        g = 1.0f;
+    drumGainParam = params.getRawParameterValue ("drumGain");
+    drumModeParam = params.getRawParameterValue ("drumMode");
+    lockParam = params.getRawParameterValue ("lock");
+    linkParam = params.getRawParameterValue ("link");
+
+    for (auto& d : decks)
+    {
+        for (auto& p : d.padPlayhead)
+            p = -1.0f;
+        for (auto& g : d.stemGains)
+            g = 1.0f;
+    }
+    decks[drumDeck].chopMode = ChopMode::Grid; // breaks chop best on the beat grid
 
     library.onChanged = [this] { sendChangeMessage(); };
 
-    // Start with a random built-in record so there's something to play right away
-    digRandom ({});
+    // Start with a random record on the sample deck and a random break on the drums deck
+    loadIndexInto (drumDeck, library.randomIndex ({}, -1, rng, 1));
+    loadIndexInto (sampleDeck, library.randomIndex ({}, -1, rng, 0));
 }
 
 SliceCrateProcessor::~SliceCrateProcessor()
@@ -41,6 +51,11 @@ juce::AudioProcessorValueTreeState::ParameterLayout SliceCrateProcessor::createL
     l.add (std::make_unique<AudioParameterBool> (ParameterID { "gate", 1 }, "Gate", true));
     l.add (std::make_unique<AudioParameterBool> (ParameterID { "choke", 1 }, "Choke", true));
     l.add (std::make_unique<AudioParameterBool> (ParameterID { "sync", 1 }, "Sync to Host Tempo", false));
+    l.add (std::make_unique<AudioParameterFloat> (ParameterID { "drumGain", 1 }, "Drum Level", NormalisableRange<float> (-24.0f, 6.0f, 0.1f), -3.0f,
+                                                  AudioParameterFloatAttributes().withLabel ("dB")));
+    l.add (std::make_unique<AudioParameterChoice> (ParameterID { "drumMode", 1 }, "Drum Play Mode", StringArray { "Loop", "One-shot" }, 0));
+    l.add (std::make_unique<AudioParameterBool> (ParameterID { "lock", 1 }, "Lock Drums to Sample Tempo", true));
+    l.add (std::make_unique<AudioParameterBool> (ParameterID { "link", 1 }, "Link Drums to Sample Pads", false));
     return l;
 }
 
@@ -54,110 +69,134 @@ void SliceCrateProcessor::prepareToPlay (double sampleRate, int)
     hostRate = sampleRate;
     for (auto& v : voices)
         v = {};
+    heldSampleNotes = 0;
     uiKeyboard.reset();
 }
 
-// ============================================================================ loading
-void SliceCrateProcessor::pushHistory()
+void SliceCrateProcessor::setEditDeck (int d)
 {
-    auto s = getSample();
+    editDeck = juce::jlimit (0, numDecks - 1, d);
+    sendChangeMessage();
+}
+
+// ============================================================================ loading
+void SliceCrateProcessor::pushHistory (int d)
+{
+    auto& dk = decks[(size_t) d];
+    auto s = dk.uiSample;
     if (s == nullptr)
         return;
-    HistoryEntry e { s->record, {}, chopMode, numSlices, currentIndex };
-    for (int i = 0; i < activePads.load(); ++i)
-        e.slices.push_back (getPad (i));
-    history.push_back (std::move (e));
-    if (history.size() > 50)
-        history.erase (history.begin());
+    HistoryEntry e { s->record, {}, dk.chopMode, dk.numSlices, dk.currentIndex };
+    for (int i = 0; i < dk.activePads.load(); ++i)
+        e.slices.push_back ({ dk.padStart[(size_t) i].load(), dk.padEnd[(size_t) i].load() });
+    dk.history.push_back (std::move (e));
+    if (dk.history.size() > 50)
+        dk.history.erase (dk.history.begin());
 }
 
 void SliceCrateProcessor::goBack()
 {
-    if (history.empty())
+    auto& dk = deck();
+    if (dk.history.empty())
         return;
-    auto e = history.back();
-    history.pop_back();
-    chopMode = e.mode;
-    numSlices = e.numSlices;
-    currentIndex = e.index;
-    startLoad (e.record, e.slices);
+    auto e = dk.history.back();
+    dk.history.pop_back();
+    dk.chopMode = e.mode;
+    dk.numSlices = e.numSlices;
+    dk.currentIndex = e.index;
+    startLoad (editDeck, e.record, e.slices);
 }
 
 void SliceCrateProcessor::digRandom (const juce::String& genre)
 {
-    auto idx = library.randomIndex (genre, currentIndex, rng);
+    // Drums deck digs breaks, unless you pick a genre (then it grabs that record's drums)
+    const int kind = genre.isNotEmpty() ? -1 : (editDeck == drumDeck ? 1 : 0);
+    auto idx = library.randomIndex (genre, deck().currentIndex, rng, kind);
     if (idx >= 0)
         loadRecord (idx);
 }
 
 void SliceCrateProcessor::stepRecord (int delta)
 {
-    auto n = library.getRecords().size();
-    if (n == 0)
-        return;
-    loadRecord (((currentIndex < 0 ? 0 : currentIndex) + delta + n) % n);
+    auto idx = library.stepIndex (deck().currentIndex, delta, editDeck == drumDeck ? 1 : 0);
+    if (idx >= 0)
+        loadRecord (idx);
 }
 
 void SliceCrateProcessor::loadRecord (int libraryIndex)
 {
+    loadIndexInto (editDeck, libraryIndex);
+}
+
+void SliceCrateProcessor::loadIndexInto (int d, int libraryIndex)
+{
     if (! juce::isPositiveAndBelow (libraryIndex, library.getRecords().size()))
         return;
-    pushHistory();
-    currentIndex = libraryIndex;
-    startLoad (library.getRecords()[libraryIndex], {});
+    pushHistory (d);
+    decks[(size_t) d].currentIndex = libraryIndex;
+    startLoad (d, library.getRecords()[libraryIndex], {});
 }
 
 void SliceCrateProcessor::loadFile (const juce::File& file)
 {
-    pushHistory();
+    pushHistory (editDeck);
     auto inCrate = library.addToCrate (file); // keep dropped songs so DIG finds them later
-    currentIndex = library.indexOf (inCrate.getFullPathName());
-    startLoad (Library::recordForFile (inCrate), {});
+    deck().currentIndex = library.indexOf (inCrate.getFullPathName());
+    startLoad (editDeck, Library::recordForFile (inCrate), {});
 }
 
-void SliceCrateProcessor::startLoad (const Record& r, std::vector<Slice> restoredSlices)
+void SliceCrateProcessor::startLoad (int d, const Record& r, std::vector<Slice> restoredSlices)
 {
-    const int gen = ++loadGeneration;
-    loading = true;
+    auto& dk = decks[(size_t) d];
+    const int gen = ++dk.loadGeneration;
+    dk.loading = true;
     sendChangeMessage();
 
     juce::WeakReference<SliceCrateProcessor> weak (this);
-    loader.addJob ([this, weak, r, gen, restoredSlices = std::move (restoredSlices)]
+    loader.addJob ([this, weak, d, r, gen, restoredSlices = std::move (restoredSlices)]
     {
         // `this` is only touched here for the format manager, which the
         // destructor keeps alive by waiting for this job to finish.
         auto loaded = Library::load (r, bgFormatManager);
-        juce::MessageManager::callAsync ([weak, loaded, gen, restoredSlices]
+        juce::MessageManager::callAsync ([weak, d, loaded, gen, restoredSlices]
         {
             auto* self = weak.get();
-            if (self == nullptr || gen != self->loadGeneration.load())
-                return; // processor gone, or a newer load superseded this one
-            self->loading = false;
+            if (self == nullptr)
+                return;
+            auto& dk2 = self->decks[(size_t) d];
+            if (gen != dk2.loadGeneration.load())
+                return; // a newer load superseded this one
+            dk2.loading = false;
             if (loaded != nullptr)
-                self->setSample (loaded, restoredSlices.empty() ? nullptr : &restoredSlices);
+                self->setSample (d, loaded, restoredSlices.empty() ? nullptr : &restoredSlices);
             self->sendChangeMessage();
         });
     });
 }
 
-void SliceCrateProcessor::setSample (SampleData::Ptr s, const std::vector<Slice>* restoredSlices)
+void SliceCrateProcessor::setSample (int d, SampleData::Ptr s, const std::vector<Slice>* restoredSlices)
 {
-    SampleData::Ptr old = uiSample; // released at the end of this function, on the message thread
-    uiSample = s;
+    auto& dk = decks[(size_t) d];
+    SampleData::Ptr old = dk.uiSample; // released at the end of this function, on the message thread
+    dk.uiSample = s;
     {
         const juce::SpinLock::ScopedLockType sl (sampleLock);
-        sample = s;
+        dk.sample = s;
     }
-    resetVoices = true;
-    if (restoredSlices != nullptr)
-        applySlices (*restoredSlices);
-    else
-        rechop();
-}
+    dk.resetVoices = true;
 
-SampleData::Ptr SliceCrateProcessor::getSample() const
-{
-    return uiSample; // message-thread copy: never contends with the audio thread
+    // A full song on the drums deck: if it has stems, play just its drums
+    if (d == drumDeck && s != nullptr && ! s->record.drums && s->hasStems() && restoredSlices == nullptr)
+    {
+        dk.stemSolo.fill (false);
+        dk.stemSolo[(size_t) StemSplitter::drums] = true;
+        updateStemGains (d);
+    }
+
+    if (restoredSlices != nullptr)
+        applySlices (d, *restoredSlices);
+    else
+        rechopDeck (d);
 }
 
 Chopper::Context SliceCrateProcessor::getChopContext() const
@@ -177,35 +216,46 @@ Chopper::Context SliceCrateProcessor::getChopContext() const
 // ============================================================================ chopping
 void SliceCrateProcessor::setChopMode (ChopMode m)
 {
-    chopMode = m;
+    deck().chopMode = m;
     rechop();
 }
 
 void SliceCrateProcessor::setNumSlices (int n)
 {
-    numSlices = juce::jlimit (1, numPads, n);
+    deck().numSlices = juce::jlimit (1, numPads, n);
     rechop();
 }
 
 void SliceCrateProcessor::rechop()
 {
-    auto s = getSample();
-    if (s == nullptr)
-        return;
-    auto ctx = getChopContext();
-    ctx.onsets = &s->onsets;
-    applySlices (Chopper::chop (ctx, chopMode, numSlices, rng));
+    rechopDeck (editDeck);
 }
 
-void SliceCrateProcessor::applySlices (const std::vector<Slice>& slices)
+void SliceCrateProcessor::rechopDeck (int d)
 {
+    auto& dk = decks[(size_t) d];
+    auto s = dk.uiSample;
+    if (s == nullptr)
+        return;
+    Chopper::Context ctx;
+    ctx.totalLength = s->audio.getNumSamples();
+    ctx.sampleRate = s->sampleRate;
+    ctx.bpm = s->bpm;
+    ctx.firstBeat = s->firstBeat;
+    ctx.onsets = &s->onsets;
+    applySlices (d, Chopper::chop (ctx, dk.chopMode, dk.numSlices, rng));
+}
+
+void SliceCrateProcessor::applySlices (int d, const std::vector<Slice>& slices)
+{
+    auto& dk = decks[(size_t) d];
     const int n = juce::jmin ((int) slices.size(), numPads);
     for (int i = 0; i < numPads; ++i)
     {
-        padStart[(size_t) i] = i < n ? slices[(size_t) i].start : 0;
-        padEnd[(size_t) i] = i < n ? slices[(size_t) i].end : 0;
+        dk.padStart[(size_t) i] = i < n ? slices[(size_t) i].start : 0;
+        dk.padEnd[(size_t) i] = i < n ? slices[(size_t) i].end : 0;
     }
-    activePads = n;
+    dk.activePads = n;
     sendChangeMessage();
 }
 
@@ -213,7 +263,7 @@ Slice SliceCrateProcessor::getPad (int pad) const
 {
     if (! juce::isPositiveAndBelow (pad, numPads))
         return {};
-    return { padStart[(size_t) pad].load(), padEnd[(size_t) pad].load() };
+    return { deck().padStart[(size_t) pad].load(), deck().padEnd[(size_t) pad].load() };
 }
 
 void SliceCrateProcessor::setPad (int pad, Slice s)
@@ -221,14 +271,15 @@ void SliceCrateProcessor::setPad (int pad, Slice s)
     auto smp = getSample();
     if (smp == nullptr || ! juce::isPositiveAndBelow (pad, numPads))
         return;
+    auto& dk = deck();
     const auto len = (juce::int64) smp->audio.getNumSamples();
     const auto minLen = (juce::int64) (0.02 * smp->sampleRate);
     s.start = juce::jlimit ((juce::int64) 0, len - minLen, s.start);
     s.end = juce::jlimit (s.start + minLen, len, s.end);
-    padStart[(size_t) pad] = s.start;
-    padEnd[(size_t) pad] = s.end;
-    if (pad >= activePads)
-        activePads = pad + 1;
+    dk.padStart[(size_t) pad] = s.start;
+    dk.padEnd[(size_t) pad] = s.end;
+    if (pad >= dk.activePads)
+        dk.activePads = pad + 1;
     sendChangeMessage();
 }
 
@@ -244,14 +295,11 @@ void SliceCrateProcessor::scalePad (int pad, double factor)
 void SliceCrateProcessor::nudgePad (int pad, int beats)
 {
     auto s = getPad (pad);
-    if (s.length() <= 0)
+    auto smp = getSample();
+    if (s.length() <= 0 || smp == nullptr)
         return;
     auto delta = (juce::int64) (beats * getChopContext().samplesPerBeat());
-    auto smp = getSample();
-    if (smp == nullptr)
-        return;
-    // Move the whole region, keeping its length
-    auto len = s.length();
+    auto len = s.length(); // move the whole region, keeping its length
     s.start = juce::jlimit ((juce::int64) 0, (juce::int64) smp->audio.getNumSamples() - len, s.start + delta);
     s.end = s.start + len;
     setPad (pad, s);
@@ -259,10 +307,19 @@ void SliceCrateProcessor::nudgePad (int pad, int beats)
 
 void SliceCrateProcessor::playPadFromUI (int pad, bool down)
 {
+    const int note = baseNoteFor (editDeck) + pad;
     if (down)
-        uiKeyboard.noteOn (1, baseNote + pad, 0.9f);
+        uiKeyboard.noteOn (1, note, 0.9f);
     else
-        uiKeyboard.noteOff (1, baseNote + pad, 0.0f);
+        uiKeyboard.noteOff (1, note, 0.0f);
+}
+
+bool SliceCrateProcessor::isDeckPlaying (int d) const
+{
+    for (auto& p : decks[(size_t) d].padPlayhead)
+        if (p.load() >= 0.0f)
+            return true;
+    return false;
 }
 
 // ============================================================================ stems
@@ -283,21 +340,22 @@ void SliceCrateProcessor::setStatus (const juce::String& s)
 
 void SliceCrateProcessor::setStemMute (int stem, bool m)
 {
-    stemMute[(size_t) stem] = m;
-    updateStemGains();
+    deck().stemMute[(size_t) stem] = m;
+    updateStemGains (editDeck);
 }
 
 void SliceCrateProcessor::setStemSolo (int stem, bool s)
 {
-    stemSolo[(size_t) stem] = s;
-    updateStemGains();
+    deck().stemSolo[(size_t) stem] = s;
+    updateStemGains (editDeck);
 }
 
-void SliceCrateProcessor::updateStemGains()
+void SliceCrateProcessor::updateStemGains (int d)
 {
-    const bool anySolo = std::any_of (stemSolo.begin(), stemSolo.end(), [] (bool b) { return b; });
-    for (size_t i = 0; i < stemGains.size(); ++i)
-        stemGains[i] = (anySolo ? stemSolo[i] : ! stemMute[i]) ? 1.0f : 0.0f;
+    auto& dk = decks[(size_t) d];
+    const bool anySolo = std::any_of (dk.stemSolo.begin(), dk.stemSolo.end(), [] (bool b) { return b; });
+    for (size_t i = 0; i < dk.stemGains.size(); ++i)
+        dk.stemGains[i] = (anySolo ? dk.stemSolo[i] : ! dk.stemMute[i]) ? 1.0f : 0.0f;
     sendChangeMessage();
 }
 
@@ -309,9 +367,10 @@ void SliceCrateProcessor::splitStems()
     splitting = true;
     splitProgress = 0.0f;
     setStatus ("STARTING");
+    const int d = editDeck;
 
     juce::WeakReference<SliceCrateProcessor> weak (this);
-    splitterPool.addJob ([this, weak, s]
+    splitterPool.addJob ([this, weak, s, d]
     {
         SampleData::Ptr copy = new SampleData (*s); // never modify the one the audio thread plays
         StemSplitter::Progress progress;
@@ -319,20 +378,27 @@ void SliceCrateProcessor::splitStems()
         progress.shouldCancel = [] { auto* job = juce::ThreadPoolJob::getCurrentThreadPoolJob(); return job != nullptr && job->shouldExit(); };
         auto error = StemSplitter::split (*copy, bgFormatManager, progress);
 
-        juce::MessageManager::callAsync ([weak, copy, error]
+        juce::MessageManager::callAsync ([weak, copy, error, d]
         {
             auto* self = weak.get();
             if (self == nullptr)
                 return;
             self->splitting = false;
-            auto current = self->getSample();
+            auto& dk = self->decks[(size_t) d];
+            auto current = dk.uiSample;
             if (error.isEmpty() && current != nullptr && current->record.id == copy->record.id)
             {
                 // Swap in the version with stems, keeping the current chops
                 std::vector<Slice> slices;
-                for (int i = 0; i < self->activePads.load(); ++i)
-                    slices.push_back (self->getPad (i));
-                self->setSample (copy, &slices);
+                for (int i = 0; i < dk.activePads.load(); ++i)
+                    slices.push_back ({ dk.padStart[(size_t) i].load(), dk.padEnd[(size_t) i].load() });
+                self->setSample (d, copy, &slices);
+                if (d == drumDeck && ! copy->record.drums)
+                {
+                    dk.stemSolo.fill (false);
+                    dk.stemSolo[(size_t) StemSplitter::drums] = true;
+                    self->updateStemGains (d);
+                }
                 self->setStatus ("STEMS READY");
             }
             else
@@ -349,22 +415,75 @@ juce::File SliceCrateProcessor::getExportFolder()
     return juce::File::getSpecialLocation (juce::File::userMusicDirectory).getChildFile ("SliceCrate Exports");
 }
 
+// Mix `len` samples of a deck's region (with its stem gains) into `out`, reading at `step`
+// source samples per output sample, looping the region. Linear interpolation is fine offline.
+static void mixRegion (juce::AudioBuffer<float>& out, const SampleData& s, Slice region, double step, float gain,
+                       const std::array<std::atomic<float>, StemSplitter::numStems>& stemGains)
+{
+    std::vector<std::pair<const juce::AudioBuffer<float>*, float>> srcs;
+    if (s.hasStems())
+    {
+        for (size_t st = 0; st < s.stems.size(); ++st)
+            if (stemGains[st].load() > 0.0f)
+                srcs.push_back ({ &s.stems[st], stemGains[st].load() * gain });
+    }
+    else
+        srcs.push_back ({ &s.audio, gain });
+
+    const auto total = (juce::int64) s.audio.getNumSamples();
+    const double rlen = (double) region.length();
+    for (auto& [buf, g] : srcs)
+        for (int ch = 0; ch < 2; ++ch)
+        {
+            const float* d = buf->getReadPointer (ch);
+            float* o = out.getWritePointer (ch);
+            double pos = 0.0;
+            for (int i = 0; i < out.getNumSamples(); ++i)
+            {
+                const double p = (double) region.start + std::fmod (pos, rlen);
+                const auto i0 = juce::jlimit ((juce::int64) 0, total - 1, (juce::int64) p);
+                const auto i1 = juce::jmin (total - 1, i0 + 1);
+                const float t = (float) (p - (double) i0);
+                o[i] += g * (d[i0] + t * (d[i1] - d[i0]));
+                pos += step;
+            }
+        }
+}
+
+double SliceCrateProcessor::drumTargetBpm (bool includePitch) const
+{
+    auto s0 = decks[sampleDeck].uiSample, s1 = decks[drumDeck].uiSample;
+    if (s1 == nullptr)
+        return 120.0;
+    if (lockParam->load() > 0.5f && s0 != nullptr)
+        return s0->bpm * (includePitch ? std::pow (2.0, pitchParam->load() / 12.0) : 1.0);
+    return s1->bpm;
+}
+
 juce::File SliceCrateProcessor::exportPad (int pad)
 {
+    auto& dk = deck();
     auto s = getSample();
     auto region = getPad (pad);
     if (s == nullptr || region.length() <= 0)
         return {};
+
+    // Mix in the linked drum loop when exporting a sample pad with LINK on
+    auto drums = decks[drumDeck].uiSample;
+    const Slice drumRegion { decks[drumDeck].padStart[(size_t) linkPad.load()].load(), decks[drumDeck].padEnd[(size_t) linkPad.load()].load() };
+    const bool withDrums = editDeck == sampleDeck && linkParam->load() > 0.5f && drums != nullptr
+                           && linkPad.load() < decks[drumDeck].activePads.load() && drumRegion.length() > 0;
 
     auto folder = getExportFolder();
     folder.createDirectory();
     juce::String stemTag;
     if (s->hasStems())
         for (int st = 0; st < StemSplitter::numStems; ++st)
-            if (stemGains[(size_t) st].load() > 0.0f)
+            if (dk.stemGains[(size_t) st].load() > 0.0f)
                 stemTag << " " << juce::String (StemSplitter::stemName (st)).toLowerCase();
-    auto name = juce::File::createLegalFileName (s->record.title + " - pad " + juce::String (pad + 1)
+    auto name = juce::File::createLegalFileName (s->record.title + " - " + (editDeck == drumDeck ? "drum pad " : "pad ") + juce::String (pad + 1)
                                                  + (s->hasStems() && stemTag.trim() != "vox drums bass music" ? " -" + stemTag : juce::String())
+                                                 + (withDrums ? " + drums" : "")
                                                  + " (" + juce::String (juce::roundToInt (s->bpm)) + " bpm)");
     auto file = folder.getChildFile (name + ".wav");
     file.deleteFile();
@@ -381,20 +500,20 @@ juce::File SliceCrateProcessor::exportPad (int pad)
     if (writer == nullptr)
         return {};
 
-    // Tiny fades so the slice doesn't click when dropped onto a clip
     juce::AudioBuffer<float> out (2, (int) region.length());
     out.clear();
-    for (int ch = 0; ch < 2; ++ch)
+    mixRegion (out, *s, region, 1.0, 1.0f, dk.stemGains);
+    if (withDrums)
     {
-        if (s->hasStems())
-        {
-            for (size_t st = 0; st < s->stems.size(); ++st)
-                if (stemGains[st].load() > 0.0f)
-                    out.addFrom (ch, 0, s->stems[st], ch, (int) region.start, (int) region.length(), stemGains[st].load());
-        }
-        else
-            out.copyFrom (ch, 0, s->audio, ch, (int) region.start, (int) region.length());
+        // Drums at the sample's tempo (tape style), resampled to the sample's rate
+        const double step = (drums->sampleRate / s->sampleRate) * (drumTargetBpm (false) / drums->bpm);
+        mixRegion (out, *drums, drumRegion, step, juce::Decibels::decibelsToGain (drumGainParam->load()), decks[drumDeck].stemGains);
+        const float peak = out.getMagnitude (0, out.getNumSamples());
+        if (peak > 0.98f)
+            out.applyGain (0.98f / peak);
     }
+
+    // Tiny fades so the slice doesn't click when dropped onto a clip
     const int fade = juce::jmin (out.getNumSamples() / 4, (int) (0.003 * s->sampleRate));
     out.applyGainRamp (0, fade, 0.0f, 1.0f);
     out.applyGainRamp (out.getNumSamples() - fade, fade, 1.0f, 0.0f);
@@ -403,16 +522,22 @@ juce::File SliceCrateProcessor::exportPad (int pad)
 }
 
 // ============================================================================ audio
-void SliceCrateProcessor::handleNoteOn (int note, float velocity)
+bool SliceCrateProcessor::deckLoops (int d) const
 {
-    const int pad = note - baseNote;
-    if (! juce::isPositiveAndBelow (pad, activePads.load()))
-        return;
+    return (d == drumDeck ? drumModeParam : modeParam)->load() < 0.5f;
+}
 
-    // Choke: a new hit cuts everything (classic chop behaviour). Otherwise only the same pad retriggers.
+bool SliceCrateProcessor::deckGates (int d) const
+{
+    return d == drumDeck || gateParam->load() > 0.5f;
+}
+
+void SliceCrateProcessor::startVoice (int d, int pad, int note, float velocity, bool linked)
+{
+    // Choke: a new hit cuts the rest of its deck (classic chop behaviour); otherwise only the same pad retriggers
     const bool choke = chokeParam->load() > 0.5f;
     for (auto& v : voices)
-        if (v.active && (choke || v.pad == pad))
+        if (v.active && v.deck == d && (choke || v.pad == pad))
             v.releasing = true;
 
     Voice* target = nullptr;
@@ -430,27 +555,65 @@ void SliceCrateProcessor::handleNoteOn (int note, float velocity)
                 target = &v;
     }
 
+    auto& dk = decks[(size_t) d];
     target->active = true;
     target->held = true;
     target->releasing = false;
+    target->linked = linked;
+    target->deck = d;
     target->pad = pad;
     target->note = note;
-    target->pos = (double) padStart[(size_t) pad].load();
+    target->pos = (double) dk.padStart[(size_t) pad].load();
     target->velocity = 0.35f + 0.65f * velocity;
     target->env = 0.0f;
 }
 
+void SliceCrateProcessor::handleNoteOn (int note, float velocity)
+{
+    const int d = (note - baseNote) / numPads;
+    const int pad = (note - baseNote) % numPads;
+    if (note < baseNote || d >= numDecks || ! juce::isPositiveAndBelow (pad, decks[(size_t) d].activePads.load()))
+        return;
+
+    startVoice (d, pad, note, velocity, false);
+
+    if (d == sampleDeck)
+    {
+        ++heldSampleNotes;
+        // LINK: keep the selected drum loop running while sample pads are played
+        const int lp = linkPad.load();
+        if (linkParam->load() > 0.5f && decks[drumDeck].sample != nullptr && lp < decks[drumDeck].activePads.load())
+        {
+            bool running = false;
+            for (auto& v : voices)
+                running = running || (v.active && v.linked && ! v.releasing);
+            if (! running)
+                startVoice (drumDeck, lp, -1, velocity, true);
+        }
+    }
+}
+
 void SliceCrateProcessor::handleNoteOff (int note)
 {
-    const bool loop = modeParam->load() < 0.5f;
-    const bool gate = gateParam->load() > 0.5f;
     for (auto& v : voices)
-        if (v.active && v.held && v.note == note)
+        if (v.active && v.held && ! v.linked && v.note == note)
         {
             v.held = false;
-            if (loop || gate)
+            if (deckLoops (v.deck) || deckGates (v.deck))
                 v.releasing = true;
         }
+
+    if (note >= baseNote && note < baseNote + numPads)
+    {
+        heldSampleNotes = juce::jmax (0, heldSampleNotes - 1);
+        if (heldSampleNotes == 0)
+            for (auto& v : voices)
+                if (v.active && v.linked)
+                {
+                    v.held = false;
+                    v.releasing = true;
+                }
+    }
 }
 
 static inline float hermite (const float* d, juce::int64 len, double pos)
@@ -465,49 +628,68 @@ static inline float hermite (const float* d, juce::int64 len, double pos)
     return ((c3 * t + c2) * t + c1) * t + y1;
 }
 
-void SliceCrateProcessor::renderVoices (juce::AudioBuffer<float>& out, int start, int num, const SampleData& s, double rate)
+void SliceCrateProcessor::renderVoices (juce::AudioBuffer<float>& out, int start, int num, const std::array<double, numDecks>& rates)
 {
-    const bool loop = modeParam->load() < 0.5f;
-    const float gain = juce::Decibels::decibelsToGain (gainParam->load());
     const float attackStep = 1.0f / (float) (0.002 * hostRate);
     const float releaseStep = 1.0f / (float) (0.012 * hostRate);
-    const auto len = (juce::int64) s.audio.getNumSamples();
-    // Sources to mix: the full record, or just the audible stems
-    std::array<const float*, 4> srcL {}, srcR {};
-    std::array<float, 4> srcGain {};
-    int numSrc = 0;
-    if (s.hasStems())
-    {
-        for (size_t st = 0; st < s.stems.size(); ++st)
-            if (auto sg = stemGains[st].load(); sg > 0.0f)
-            {
-                srcL[(size_t) numSrc] = s.stems[st].getReadPointer (0);
-                srcR[(size_t) numSrc] = s.stems[st].getReadPointer (1);
-                srcGain[(size_t) numSrc++] = sg;
-            }
-    }
-    else
-    {
-        srcL[0] = s.audio.getReadPointer (0);
-        srcR[0] = s.audio.getReadPointer (1);
-        srcGain[0] = 1.0f;
-        numSrc = 1;
-    }
     float* outL = out.getWritePointer (0);
     float* outR = out.getWritePointer (1);
-    const double edgeFade = 0.003 * s.sampleRate; // micro-fade at slice edges (in source samples)
+
+    // Per-deck sources: the full record, or just its audible stems
+    struct Src
+    {
+        std::array<const float*, 4> l {}, r {};
+        std::array<float, 4> g {};
+        int n = 0;
+        juce::int64 len = 0;
+        float gain = 1.0f;
+        double edgeFade = 0.0;
+    };
+    std::array<Src, numDecks> srcs;
+    for (int d = 0; d < numDecks; ++d)
+    {
+        auto& dk = decks[(size_t) d];
+        auto& sc = srcs[(size_t) d];
+        if (dk.sample == nullptr)
+            continue;
+        const auto& s = *dk.sample;
+        sc.len = s.audio.getNumSamples();
+        sc.edgeFade = 0.003 * s.sampleRate; // micro-fade at slice edges (in source samples)
+        sc.gain = juce::Decibels::decibelsToGain ((d == drumDeck ? drumGainParam : gainParam)->load());
+        if (s.hasStems())
+        {
+            for (size_t st = 0; st < s.stems.size(); ++st)
+                if (auto sg = dk.stemGains[st].load(); sg > 0.0f)
+                {
+                    sc.l[(size_t) sc.n] = s.stems[st].getReadPointer (0);
+                    sc.r[(size_t) sc.n] = s.stems[st].getReadPointer (1);
+                    sc.g[(size_t) sc.n++] = sg;
+                }
+        }
+        else
+        {
+            sc.l[0] = s.audio.getReadPointer (0);
+            sc.r[0] = s.audio.getReadPointer (1);
+            sc.g[0] = 1.0f;
+            sc.n = 1;
+        }
+    }
 
     for (auto& v : voices)
     {
         if (! v.active)
             continue;
-        const auto ps = padStart[(size_t) v.pad].load();
-        const auto pe = juce::jmin (padEnd[(size_t) v.pad].load(), len);
-        if (pe - ps < 4)
+        auto& dk = decks[(size_t) v.deck];
+        const auto& sc = srcs[(size_t) v.deck];
+        const auto ps = dk.padStart[(size_t) v.pad].load();
+        const auto pe = juce::jmin (dk.padEnd[(size_t) v.pad].load(), sc.len);
+        if (dk.sample == nullptr || pe - ps < 4)
         {
             v.active = false;
             continue;
         }
+        const bool loop = v.linked || deckLoops (v.deck);
+        const double rate = rates[(size_t) v.deck];
 
         for (int i = start; i < start + num; ++i)
         {
@@ -537,12 +719,12 @@ void SliceCrateProcessor::renderVoices (juce::AudioBuffer<float>& out, int start
             }
 
             const double distEdge = juce::jmin (v.pos - (double) ps, (double) pe - v.pos);
-            const float edge = distEdge < edgeFade ? (float) juce::jmax (0.0, distEdge / edgeFade) : 1.0f;
-            const float g = gain * v.velocity * v.env * edge;
-            for (int k = 0; k < numSrc; ++k)
+            const float edge = distEdge < sc.edgeFade ? (float) juce::jmax (0.0, distEdge / sc.edgeFade) : 1.0f;
+            const float g = sc.gain * v.velocity * v.env * edge;
+            for (int k = 0; k < sc.n; ++k)
             {
-                outL[i] += g * srcGain[(size_t) k] * hermite (srcL[(size_t) k], len, v.pos);
-                outR[i] += g * srcGain[(size_t) k] * hermite (srcR[(size_t) k], len, v.pos);
+                outL[i] += g * sc.g[(size_t) k] * hermite (sc.l[(size_t) k], sc.len, v.pos);
+                outR[i] += g * sc.g[(size_t) k] * hermite (sc.r[(size_t) k], sc.len, v.pos);
             }
             v.pos += rate;
         }
@@ -557,22 +739,39 @@ void SliceCrateProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
     uiKeyboard.processNextMidiBuffer (midi, 0, numSamples, true);
 
     const juce::SpinLock::ScopedTryLockType sl (sampleLock);
-    if (! sl.isLocked() || sample == nullptr)
+    if (! sl.isLocked())
         return;
-    const auto& s = *sample;
 
-    if (resetVoices.exchange (false))
-        for (auto& v : voices)
-            v.active = false;
+    for (auto& dk : decks)
+        if (dk.resetVoices.exchange (false))
+            for (auto& v : voices)
+                if (&decks[(size_t) v.deck] == &dk)
+                    v.active = false;
 
-    // Playback rate: tape-style (pitch and speed move together)
-    double rate = s.sampleRate / hostRate * std::pow (2.0, pitchParam->load() / 12.0);
+    // Playback rates, tape style (pitch and speed move together)
+    double hostBpm = 0.0;
     if (syncParam->load() > 0.5f)
         if (auto* ph = getPlayHead())
             if (auto pos = ph->getPosition())
                 if (auto bpm = pos->getBpm())
-                    if (*bpm > 20.0 && s.bpm > 20.0)
-                        rate *= *bpm / s.bpm;
+                    hostBpm = *bpm > 20.0 ? *bpm : 0.0;
+
+    const double pitchRatio = std::pow (2.0, pitchParam->load() / 12.0);
+    std::array<double, numDecks> rates { 1.0, 1.0 };
+    const auto* s0 = decks[sampleDeck].sample.get();
+    const auto* s1 = decks[drumDeck].sample.get();
+    if (s0 != nullptr)
+        rates[sampleDeck] = s0->sampleRate / hostRate * pitchRatio * (hostBpm > 0.0 ? hostBpm / s0->bpm : 1.0);
+    if (s1 != nullptr)
+    {
+        // Drums follow the host when synced, otherwise the sample's (pitched) tempo when locked
+        double target = s1->bpm;
+        if (hostBpm > 0.0)
+            target = hostBpm;
+        else if (lockParam->load() > 0.5f && s0 != nullptr)
+            target = s0->bpm * pitchRatio;
+        rates[drumDeck] = s1->sampleRate / hostRate * target / juce::jmax (20.0, s1->bpm);
+    }
 
     int cursor = 0;
     for (const auto meta : midi)
@@ -581,7 +780,7 @@ void SliceCrateProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
         const int at = juce::jlimit (0, numSamples, meta.samplePosition);
         if (at > cursor)
         {
-            renderVoices (buffer, cursor, at - cursor, s, rate);
+            renderVoices (buffer, cursor, at - cursor, rates);
             cursor = at;
         }
         if (msg.isNoteOn())
@@ -589,49 +788,98 @@ void SliceCrateProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
         else if (msg.isNoteOff())
             handleNoteOff (msg.getNoteNumber());
         else if (msg.isAllNotesOff() || msg.isAllSoundOff())
+        {
             for (auto& v : voices)
                 v.releasing = true;
+            heldSampleNotes = 0;
+        }
     }
     if (cursor < numSamples)
-        renderVoices (buffer, cursor, numSamples - cursor, s, rate);
+        renderVoices (buffer, cursor, numSamples - cursor, rates);
 
     // Playheads for the UI (latest voice per pad)
-    std::array<float, numPads> heads;
-    heads.fill (-1.0f);
+    std::array<std::array<float, numPads>, numDecks> heads;
+    for (auto& h : heads)
+        h.fill (-1.0f);
     for (auto& v : voices)
         if (v.active && ! v.releasing)
-            heads[(size_t) v.pad] = (float) v.pos;
-    for (int p = 0; p < numPads; ++p)
-        padPlayhead[(size_t) p] = heads[(size_t) p];
+            heads[(size_t) v.deck][(size_t) v.pad] = (float) v.pos;
+    for (int d = 0; d < numDecks; ++d)
+        for (int p = 0; p < numPads; ++p)
+            decks[(size_t) d].padPlayhead[(size_t) p] = heads[(size_t) d][(size_t) p];
 }
 
 // ============================================================================ state
-void SliceCrateProcessor::getStateInformation (juce::MemoryBlock& destData)
+juce::ValueTree SliceCrateProcessor::deckState (int d) const
 {
-    auto state = params.copyState();
-    juce::ValueTree root ("SliceCrate");
-    root.appendChild (state, nullptr);
-    if (auto s = getSample())
-        root.setProperty ("record", s->record.id, nullptr);
-    root.setProperty ("chopMode", (int) chopMode, nullptr);
-    root.setProperty ("numSlices", numSlices, nullptr);
+    const auto& dk = decks[(size_t) d];
+    juce::ValueTree t ("Deck");
+    t.setProperty ("index", d, nullptr);
+    if (dk.uiSample != nullptr)
+        t.setProperty ("record", dk.uiSample->record.id, nullptr);
+    t.setProperty ("chopMode", (int) dk.chopMode, nullptr);
+    t.setProperty ("numSlices", dk.numSlices, nullptr);
     juce::String mutes, solos;
     for (int i = 0; i < StemSplitter::numStems; ++i)
     {
-        mutes << (stemMute[(size_t) i] ? "1" : "0");
-        solos << (stemSolo[(size_t) i] ? "1" : "0");
+        mutes << (dk.stemMute[(size_t) i] ? "1" : "0");
+        solos << (dk.stemSolo[(size_t) i] ? "1" : "0");
     }
-    root.setProperty ("stemMute", mutes, nullptr);
-    root.setProperty ("stemSolo", solos, nullptr);
+    t.setProperty ("stemMute", mutes, nullptr);
+    t.setProperty ("stemSolo", solos, nullptr);
     juce::ValueTree pads ("Pads");
-    for (int i = 0; i < activePads.load(); ++i)
+    for (int i = 0; i < dk.activePads.load(); ++i)
     {
         juce::ValueTree p ("Pad");
-        p.setProperty ("start", (juce::int64) padStart[(size_t) i].load(), nullptr);
-        p.setProperty ("end", (juce::int64) padEnd[(size_t) i].load(), nullptr);
+        p.setProperty ("start", (juce::int64) dk.padStart[(size_t) i].load(), nullptr);
+        p.setProperty ("end", (juce::int64) dk.padEnd[(size_t) i].load(), nullptr);
         pads.appendChild (p, nullptr);
     }
-    root.appendChild (pads, nullptr);
+    t.appendChild (pads, nullptr);
+    return t;
+}
+
+void SliceCrateProcessor::restoreDeck (int d, const juce::ValueTree& t)
+{
+    auto& dk = decks[(size_t) d];
+    dk.chopMode = (ChopMode) juce::jlimit (0, 2, (int) t.getProperty ("chopMode", 0));
+    dk.numSlices = juce::jlimit (1, numPads, (int) t.getProperty ("numSlices", 8));
+    auto mutes = t.getProperty ("stemMute", "0000").toString(), solos = t.getProperty ("stemSolo", "0000").toString();
+    for (int i = 0; i < StemSplitter::numStems; ++i)
+    {
+        dk.stemMute[(size_t) i] = mutes[i] == '1';
+        dk.stemSolo[(size_t) i] = solos[i] == '1';
+    }
+    updateStemGains (d);
+
+    std::vector<Slice> slices;
+    for (auto pad : t.getChildWithName ("Pads"))
+        slices.push_back ({ (juce::int64) pad.getProperty ("start"), (juce::int64) pad.getProperty ("end") });
+
+    auto id = t.getProperty ("record").toString();
+    if (id.isEmpty())
+        return;
+    auto idx = library.indexOf (id);
+    Record r;
+    if (idx >= 0)
+        r = library.getRecords()[idx];
+    else if (! id.startsWith ("builtin:") && juce::File (id).existsAsFile())
+        r = Library::recordForFile (juce::File (id));
+    else
+        return; // record went missing: keep whatever is loaded
+    dk.currentIndex = idx;
+    startLoad (d, r, slices); // empty slices -> fresh chop
+}
+
+void SliceCrateProcessor::getStateInformation (juce::MemoryBlock& destData)
+{
+    juce::ValueTree root ("SliceCrate");
+    root.setProperty ("version", 2, nullptr);
+    root.setProperty ("linkPad", linkPad.load(), nullptr);
+    root.setProperty ("editDeck", editDeck, nullptr);
+    root.appendChild (params.copyState(), nullptr);
+    for (int d = 0; d < numDecks; ++d)
+        root.appendChild (deckState (d), nullptr);
     if (auto xml = root.createXml())
         copyXmlToBinary (*xml, destData);
 }
@@ -648,34 +896,17 @@ void SliceCrateProcessor::setStateInformation (const void* data, int sizeInBytes
     auto p = root.getChildWithName (params.state.getType());
     if (p.isValid())
         params.replaceState (p);
-    chopMode = (ChopMode) juce::jlimit (0, 2, (int) root.getProperty ("chopMode", 0));
-    numSlices = juce::jlimit (1, numPads, (int) root.getProperty ("numSlices", 8));
-    auto mutes = root.getProperty ("stemMute", "0000").toString(), solos = root.getProperty ("stemSolo", "0000").toString();
-    for (int i = 0; i < StemSplitter::numStems; ++i)
+    linkPad = juce::jlimit (0, numPads - 1, (int) root.getProperty ("linkPad", 0));
+    editDeck = juce::jlimit (0, numDecks - 1, (int) root.getProperty ("editDeck", 0));
+
+    if ((int) root.getProperty ("version", 1) < 2)
     {
-        stemMute[(size_t) i] = mutes[i] == '1';
-        stemSolo[(size_t) i] = solos[i] == '1';
-    }
-    updateStemGains();
-
-    std::vector<Slice> slices;
-    for (auto pad : root.getChildWithName ("Pads"))
-        slices.push_back ({ (juce::int64) pad.getProperty ("start"), (juce::int64) pad.getProperty ("end") });
-
-    auto id = root.getProperty ("record").toString();
-    if (id.isEmpty())
+        restoreDeck (sampleDeck, root); // v1 sessions: one deck, stored at the top level
         return;
-    auto idx = library.indexOf (id);
-    Record r;
-    if (idx >= 0)
-        r = library.getRecords()[idx];
-    else if (! id.startsWith ("builtin:") && juce::File (id).existsAsFile())
-        r = Library::recordForFile (juce::File (id));
-    else
-        return; // record went missing: keep whatever is loaded
-    currentIndex = idx;
-    startLoad (r, slices); // empty slices -> fresh chop
-
+    }
+    for (auto t : root)
+        if (t.hasType ("Deck"))
+            restoreDeck (juce::jlimit (0, numDecks - 1, (int) t.getProperty ("index", 0)), t);
 }
 
 juce::AudioProcessorEditor* SliceCrateProcessor::createEditor()
